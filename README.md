@@ -76,7 +76,9 @@ The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | Ne
 
 ## Running from Datto RMM
 
-Create a PowerShell component, paste in the contents of `Secure-IISServer.ps1`, and set the timeout to at least **120 minutes**, because one run can install the .NET and Windows updates. A component has no one to answer the questions, so it uses these variables instead. In a console you can set them first (for example `$env:RebootAfter = 'true'`) to skip a question.
+The quickest way is to import the ready-made component: download [`datto/IIS2Heal.cpt`](datto/IIS2Heal.cpt), then in Datto RMM go to **Automation > Components > Import**. It's a PowerShell component with the wrapper pasted in, a 120-minute timeout, the variables below and their descriptions. Check the variables before you run it.
+
+To build it yourself instead, create a PowerShell component, paste in the contents of `Secure-IISServer.ps1`, and set the timeout to at least **120 minutes**, because one run can install the .NET and Windows updates. Paste the script rather than running it with `irm | iex`, so Datto gets the exit code. A component has no one to answer the questions, so it uses these variables instead. In a console you can set them first (for example `$env:RebootAfter = 'true'`) to skip a question.
 
 | Variable | Values | Default |
 |---|---|---|
@@ -85,6 +87,8 @@ Create a PowerShell component, paste in the contents of `Secure-IISServer.ps1`, 
 | `KeyMode` | `Remove` / `Replace` | `Remove` |
 | `Force` | `true` | Rotate again, or rotate on Server 2016/23H2 |
 | `ResultUDF` | `1`-`30` | Writes the result line to that Datto UDF |
+
+The `.cpt` holds its own copy of the wrapper, so it's exported again whenever `Secure-IISServer.ps1` changes. If you imported an older copy, import the new one or paste the new script into your component.
 
 Run the job again after each restart. To check servers without changing anything, run `Verify-CVE-2026-105519.ps1` with `ResultUDF` set: the UDF then shows the patch status, whether IIS is installed, and how many `web.config` files use Forms authentication or access rules.
 
