@@ -67,12 +67,16 @@ The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | Ne
 | Result | Exit code | Next step |
 |---|---|---|
 | `COMPLETE` | 0 | Nothing. All fixes are in effect, and the keys were rotated or don't need to be. |
+| `RESTART_SCHEDULED` | 0 | An update is installed and the restart is scheduled (`RebootAfter` was `true`). Run it again after the restart. |
 | `FAILED` | 1 | An install or the rotation failed. Read the step output above the result. |
-| `WAITING_FOR_REBOOT` | 2 | Restart, or wait for the scheduled restart, then run it again. |
+| `WAITING_FOR_REBOOT` | 2 | An update is installed and needs a restart that nobody scheduled. Restart, then run it again. |
 | `OUT_OF_SCOPE` | 3 | Not Windows Server 2016-2025. |
 | `ERROR` | 4 | A script couldn't be downloaded or run. |
 | `NEEDS_REVIEW` | 5 | A check needs a person, for example an update listed as installed while the files are still old. |
 | `KEYS_TO_REVIEW` | 6 | Datto only: all fixes are in effect, but `web.config` holds a `machineKey` or passwords. |
+| `ALREADY_RUNNING` | 7 | Another run is still going on the same server, so this one did nothing. Check that run's result. |
+
+Only one run at a time works on a server: a second one stops straight away with `ALREADY_RUNNING`, because two runs would share the download folder and break each other.
 
 ## Running from Datto RMM
 
@@ -89,6 +93,13 @@ To build it yourself instead, create a PowerShell component, paste in the conten
 | `ResultUDF` | `1`-`30` | Writes the result line to that Datto UDF |
 
 The `.cpt` holds its own copy of the wrapper, so it's exported again whenever `Secure-IISServer.ps1` changes. If you imported an older copy, import the new one or paste the new script into your component.
+
+**A Failure in Datto doesn't always mean something broke.** Datto marks every non-zero exit code as Failure, so read the `RESULT` line at the end of StdOut, or the UDF:
+
+- `WAITING_FOR_REBOOT` shows as Failure on purpose: the update is installed, and someone needs to restart the server. Run the job with `RebootAfter` = `true` and you get `RESTART_SCHEDULED` instead, which shows as Success.
+- `KEYS_TO_REVIEW` and `ALREADY_RUNNING` also need a person, not a fix.
+
+With `ResultUDF` set, the UDF starts with the result word, so a device filter on that UDF (for example, starts with `WAITING_FOR_REBOOT`) lists the servers still waiting for a restart.
 
 Run the job again after each restart. To check servers without changing anything, run `Verify-CVE-2026-105519.ps1` with `ResultUDF` set: the UDF then shows the patch status, whether IIS is installed, and how many `web.config` files use Forms authentication or access rules.
 

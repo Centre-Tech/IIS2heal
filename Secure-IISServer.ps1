@@ -11,7 +11,8 @@
          If CVE-2026-105519 isn't fixed, install the December 10 out-of-band cumulative update, which fixes
          both. Otherwise, if only IIS2Bleed isn't fixed, install the December 8 cumulative update.
          Server 2016 isn't affected by IIS2Bleed but is affected by CVE-2026-105519.
-      3. Reboot: if any fix needs one, restart with a 5-minute warning, or stop and report WAITING_FOR_REBOOT.
+      3. Reboot: if any fix needs one, restart with a 5-minute warning (RESTART_SCHEDULED), or stop and report
+         WAITING_FOR_REBOOT.
            In a console:          asks at the very start, before anything installs, so you can answer and walk away.
            As a Datto component:  restarts only with RebootAfter = true.
       4. Machine keys: once all fixes are in effect, the rotation script reports what's on the server.
@@ -26,13 +27,21 @@
 
     Result              Exit  Meaning / next step
     COMPLETE            0     all fixes in effect; keys rotated, or nothing in web.config that needs it
+    RESTART_SCHEDULED   0     an update is installed and the restart is scheduled (RebootAfter = true); run this
+                              again after the restart
     FAILED              1     an install or the rotation failed; see the step output
-    WAITING_FOR_REBOOT  2     restart (or wait for the scheduled restart), then run this again
+    WAITING_FOR_REBOOT  2     an update is installed and needs a restart nobody scheduled: restart, then run this
+                              again. Non-zero on purpose, so Datto shows Failure and someone restarts the server
     OUT_OF_SCOPE        3     not Windows Server 2016-2025
     ERROR               4     a script could not be downloaded or run
     NEEDS_REVIEW        5     a check result needs a person (for example REVIEW from a verify script)
     KEYS_TO_REVIEW      6     all fixes in effect; web.config holds a machineKey or passwords. Rotate (Apply = true)
                               if the server faced the internet while unpatched; change the passwords by hand
+    ALREADY_RUNNING     7     another run is still going on this server; this one did nothing. Check that run's
+                              result. Two runs at once would share the download folder and break each other
+
+    Datto RMM marks every non-zero exit as Failure. So a Failure there means "read the RESULT line", not always
+    "broken": WAITING_FOR_REBOOT, KEYS_TO_REVIEW and ALREADY_RUNNING need a person, not a fix.
 
     In a console it asks everything it needs; no variables required. Run PowerShell as administrator, then:
       irm a.xon.ac/iis2heal | iex          (short link; works from inside the US only)
@@ -50,7 +59,10 @@
     Keep the GitHub repository and the short-link service locked down.
 
 .NOTES
-    Version 1.5, 2026-12-10. 1.5: adds CVE-2026-105519 (IIS access bypass); one out-of-band update fixes it and
+    Version 1.6, 2026-12-10. 1.6: RESTART_SCHEDULED (exit 0) when RebootAfter scheduled the restart, so Datto shows
+    Success; WAITING_FOR_REBOOT (exit 2, Failure in Datto) only when nobody scheduled one. Only one run at a time
+    per server (ALREADY_RUNNING); that run doesn't write the UDF, so the real result isn't overwritten.
+    1.5: adds CVE-2026-105519 (IIS access bypass); one out-of-band update fixes it and
     IIS2Bleed together. 1.4: downloads the step scripts straight from GitHub instead of the a.xon.ac short
     links, so it works outside the US. 1.3: status line before each step, script output shown live with timings.
     1.2: in a console, asks at the start whether to restart automatically.
@@ -130,6 +142,18 @@ else                                                                            
 $work = Join-Path $env:windir 'Temp\IISSecure'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 
+# One run at a time per server: two runs would share the download folders and wusa, and break each other.
+# A run that was killed leaves the lock abandoned, which the next run takes over.
+$lock     = $null
+$haveLock = $false
+try {
+    $lock = New-Object System.Threading.Mutex($false, 'Global\IIS2heal')
+    try   { $haveLock = $lock.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] { $haveLock = $true }
+} catch {
+    $lock = $null; $haveLock = $true   # no lock to be had (e.g. not run as administrator): carry on without one
+}
+
 # The wrapper handles restarts, the UDF and the rotation prompt itself; the child scripts must not see these
 $wantReboot = Test-Truthy $env:RebootAfter
 $udfSlot    = $env:ResultUDF
@@ -137,7 +161,7 @@ $ask        = [string]::IsNullOrWhiteSpace($env:Apply) -and (Test-Interactive)
 $savedEnv   = @{ RebootAfter = $env:RebootAfter; ResultUDF = $env:ResultUDF; Apply = $env:Apply }
 
 # Ask up front, before anything long runs, so whoever started it can walk away
-if ([string]::IsNullOrWhiteSpace($env:RebootAfter) -and (Test-Interactive)) {
+if ($haveLock -and [string]::IsNullOrWhiteSpace($env:RebootAfter) -and (Test-Interactive)) {
     $answer     = Read-Host "If an update needs a restart, restart $env:COMPUTERNAME automatically (5-minute warning to signed-in users)? [y/N]"
     $wantReboot = $answer -match '^\s*(y|yes)\s*$'
     if ($wantReboot) { Write-Output 'OK: will restart automatically if needed. Run this again after the restart for the key check.' }
@@ -152,6 +176,12 @@ $needReboot = $false
 
 try {
     do {
+        if (-not $haveLock) {
+            $final  = 'ALREADY_RUNNING'
+            $detail = 'another iis2heal run is still going on this server; this one did nothing. Check that run''s result when it finishes'
+            break
+        }
+
         # ---- 1. NemesIIS ----
         $s = Invoke-Step 'CheckNemesIIS' $psExe $work 'Checking the NemesIIS fix (.NET update)...'; $state.NemesIIS = $s.Status
         if ($s.Status -eq 'OUT_OF_SCOPE') { $final = 'OUT_OF_SCOPE'; $detail = 'not Windows Server 2016-2025'; break }
@@ -219,13 +249,17 @@ try {
 
         # ---- 3. Reboot ----
         if ($needReboot) {
+            # RESTART_SCHEDULED (exit 0): nothing for a person to do. WAITING_FOR_REBOOT (exit 2): Datto shows Failure
+            # on purpose, so someone restarts the server
             $final = 'WAITING_FOR_REBOOT'
             if ($wantReboot) {
                 & shutdown.exe /r /t 300 /d p:2:17 /c 'Restarting in 5 minutes to finish the December 2026 IIS security updates.'
-                if ($LASTEXITCODE -eq 0) { $detail = 'restart scheduled in 5 minutes (cancel: shutdown /a); run this again after it is back' }
-                else                     { $detail = "a restart is needed; shutdown.exe returned $LASTEXITCODE (one may already be scheduled)" }
-            } else {
+                if ($LASTEXITCODE -eq 0) { $final = 'RESTART_SCHEDULED'; $detail = 'restart scheduled in 5 minutes (cancel: shutdown /a); run this again after it is back' }
+                else                     { $detail = "a restart is needed and couldn't be scheduled (shutdown.exe returned $LASTEXITCODE; one may already be pending): restart, then run this again" }
+            } elseif (Test-Interactive) {
                 $detail = 'restart the server, then run this again'
+            } else {
+                $detail = 'update installed, restart needed (RebootAfter was not true): restart, then run this again. Datto shows Failure so this gets looked at'
             }
             break
         }
@@ -281,6 +315,10 @@ try {
     $final  = 'ERROR'
     $detail = $_.Exception.Message
 } finally {
+    if ($lock) {
+        if ($haveLock) { try { $lock.ReleaseMutex() } catch { } }
+        $lock.Dispose()
+    }
     # Put the variables back as they were (matters when run in a console)
     foreach ($n in $savedEnv.Keys) {
         if ($null -ne $savedEnv[$n]) { Set-Item -Path "Env:\$n" -Value $savedEnv[$n] }
@@ -288,12 +326,14 @@ try {
     }
 }
 
-$exitCodes = @{ COMPLETE = 0; FAILED = 1; WAITING_FOR_REBOOT = 2; OUT_OF_SCOPE = 3; ERROR = 4; NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6 }
+$exitCodes = @{ COMPLETE = 0; RESTART_SCHEDULED = 0; FAILED = 1; WAITING_FOR_REBOOT = 2; OUT_OF_SCOPE = 3; ERROR = 4
+                NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6; ALREADY_RUNNING = 7 }
 $line = 'RESULT: {0} | Host: {1} | NemesIIS: {2} | IIS2Bleed: {3} | CVE-2026-105519: {4} | keys: {5} | {6}' -f $final, $env:COMPUTERNAME, $state.NemesIIS, $state.IIS2Bleed, $state.Bypass, $state.Keys, $detail
 Write-Output ''
 Write-Output $line
 
-if ($udfSlot -match '^([1-9]|[12][0-9]|30)$') {
+# A run that found another one going leaves the UDF alone, so it can't overwrite that run's result
+if ($udfSlot -match '^([1-9]|[12][0-9]|30)$' -and $final -ne 'ALREADY_RUNNING') {
     try {
         $udf = ($line -replace '^RESULT: ', '') + (' | {0:yyyy-MM-dd HH:mm}' -f (Get-Date))
         if ($udf.Length -gt 255) { $udf = $udf.Substring(0, 255) }
