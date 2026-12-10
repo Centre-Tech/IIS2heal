@@ -1,0 +1,126 @@
+# IIS2heal
+
+PowerShell scripts that check and fix the two December 2026 IIS vulnerabilities on Windows Server, then rotate ASP.NET machine keys where that's needed. Run the wrapper once and it does the next step that's due. Run it again after each restart until it reports `COMPLETE`.
+
+| Name | CVE | What it is | What fixes it |
+|---|---|---|---|
+| NemesIIS | [CVE-2026-142748](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748) | ASP.NET / .NET Framework remote code execution through IIS (CVSS 9.8). Exploited in the wild. | December 8, 2026 .NET Framework update (on Server 2016, the December OS cumulative update) |
+| IIS2Bleed | [CVE-2026-145705](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705) | HTTP.sys out-of-bounds read over HTTP/2 and HTTP/3 range requests. Can leak `web.config`, including its `machineKey`. | December 8, 2026 Windows cumulative update only. The .NET update does **not** fix it. |
+
+## Quick start
+
+Open PowerShell **as administrator** on the server and run one of these:
+
+```powershell
+# Short link (works from inside the US only)
+irm a.xon.ac/iis2heal | iex
+
+# Full address (works from anywhere)
+irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Secure-IISServer.ps1 | iex
+```
+
+It asks two questions, so you don't need to set any variables:
+
+1. **At the start:** whether to restart the server automatically if an update needs it. Users who are signed in get a 5-minute warning. Answer, then walk away while it installs.
+2. **At the end:** once both fixes are in effect, it shows what it found in `web.config` and recommends whether to rotate the machine keys. Then it asks `[y/N]` before changing anything.
+
+Each step prints a timestamped status line, and its output shows as it runs. Installing a cumulative update can take 30 to 60 minutes.
+
+## The scripts
+
+The wrapper downloads the other five from this repository each time it runs. Each one also works on its own.
+
+| Script | Short link | What it does | Changes the server? |
+|---|---|---|---|
+| [`Secure-IISServer.ps1`](Secure-IISServer.ps1) | `a.xon.ac/iis2heal` | Wrapper: runs the steps below in order | Through the scripts below |
+| [`Verify-CVE-2026-142748.ps1`](Verify-CVE-2026-142748.ps1) | `a.xon.ac/check2026142748` | NemesIIS check: compares .NET Framework file versions on disk with the fixed builds | No |
+| [`Remediate-CVE-2026-142748.ps1`](Remediate-CVE-2026-142748.ps1) | `a.xon.ac/fix2026142748` | NemesIIS fix: downloads the right .NET MSUs from the Microsoft Update Catalog, checks their SHA-1 and installs them | Yes |
+| [`Verify-CVE-2026-145705.ps1`](Verify-CVE-2026-145705.ps1) | `a.xon.ac/check2026145705` | IIS2Bleed check: compares the OS build with the fixed build. Also reports whether IIS is installed, the HTTP/2 and HTTP/3 settings, and any explicit `machineKey` (values are never printed). | No |
+| [`Remediate-CVE-2026-145705.ps1`](Remediate-CVE-2026-145705.ps1) | `a.xon.ac/fix2026145705` | IIS2Bleed fix: downloads the December cumulative update from the Microsoft Update Catalog, checks its SHA-1 and installs it | Yes |
+| [`Rotate-IISMachineKey.ps1`](Rotate-IISMachineKey.ps1) | `a.xon.ac/iiskeyrotate` | Reports machine keys and connection-string passwords. Rotates the keys only after you confirm. | Only if you confirm |
+
+To run one script on its own, swap in its file name:
+
+```powershell
+irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Verify-CVE-2026-145705.ps1 | iex
+```
+
+### Fixed builds
+
+| Windows Server | NemesIIS (.NET) | IIS2Bleed (OS build) |
+|---|---|---|
+| 2016 | KB5134786 (OS cumulative update, 14393.9782) + KB5137295 (.NET 4.8) | Not affected |
+| 2019 | KB5137289 (.NET 4.8) or KB5137290 (.NET 4.7.2) | 17763.9623, KB5134640 |
+| 2022 | KB5137284 (.NET 4.8.1) or KB5137287 (.NET 4.8) | 20348.6016, KB5133464 |
+| 2025 | KB5137282 (.NET 4.8.1) | 26100.34029, KB5134635 (hotpatch: KB5134633) |
+| 23H2 | Not covered (no December update) | Not affected |
+
+A later cumulative update also passes, because it carries the fix.
+
+## Results
+
+The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | NemesIIS: PATCHED | IIS2Bleed: PATCHED | keys: not rotated | ...`
+
+| Result | Exit code | Next step |
+|---|---|---|
+| `COMPLETE` | 0 | Nothing. Both fixes are in effect, and the keys were rotated or don't need to be. |
+| `FAILED` | 1 | An install or the rotation failed. Read the step output above the result. |
+| `WAITING_FOR_REBOOT` | 2 | Restart, or wait for the scheduled restart, then run it again. |
+| `OUT_OF_SCOPE` | 3 | Not Windows Server 2016-2025. |
+| `ERROR` | 4 | A script couldn't be downloaded or run. |
+| `NEEDS_REVIEW` | 5 | A check needs a person, for example an update listed as installed while the files are still old. |
+| `KEYS_TO_REVIEW` | 6 | Datto only: both fixes are in effect, but `web.config` holds a `machineKey` or passwords. |
+
+## Running from Datto RMM
+
+Create a PowerShell component, paste in the contents of `Secure-IISServer.ps1`, and set the timeout to at least **120 minutes**, because one run can install both updates. A component has no one to answer the questions, so it uses these variables instead. In a console you can set them first (for example `$env:RebootAfter = 'true'`) to skip a question.
+
+| Variable | Values | Default |
+|---|---|---|
+| `RebootAfter` | `true` / `false` | Don't restart. Restart with a 5-minute warning when `true`. |
+| `Apply` | `true` / `false` | Report only. `true` rotates the keys without asking. |
+| `KeyMode` | `Remove` / `Replace` | `Remove` |
+| `Force` | `true` | Rotate again, or rotate on Server 2016/23H2 |
+| `ResultUDF` | `1`-`30` | Writes the result line to that Datto UDF |
+
+Run the job again after each restart. To check servers without changing anything, run `Verify-CVE-2026-145705.ps1` with `ResultUDF` set: the UDF then shows the patch status and whether IIS is installed on each server.
+
+## Machine key rotation
+
+IIS2Bleed's published attack reads `web.config`, and patching doesn't invalidate a key that has already leaked. Rotation is recommended when:
+
+- the server faced the internet while it was unpatched **and** `web.config` holds a `machineKey` or passwords, or
+- attacker code ran on the server (for example, an EDR caught a NemesIIS command run by `w3wp.exe`). Code running as the app pool can read its own auto-generated keys, so rotate everything.
+
+When you confirm, `Rotate-IISMachineKey.ps1` does the following:
+
+1. Refuses unless the IIS2Bleed fix is in effect and no restart is pending.
+2. Backs up each file it changes to `%windir%\Temp\IISKeyRotate\<date-time>`, readable only by Administrators and SYSTEM.
+3. For keys written into `web.config`:
+   - `KeyMode = Remove` (the default) sets them to `AutoGenerate,IsolateApps`.
+   - `KeyMode = Replace` writes new random keys.
+4. Stops IIS, deletes every app pool's auto-generated keys, and starts IIS again. IIS is down for a few seconds.
+5. Records the rotation under `HKLM\SOFTWARE\Axon\IISKeyRotate`.
+
+Side effects: everyone signed in to the sites is signed out, and data an app encrypted with the old key may become unreadable. Check with the app vendor first.
+
+It never prints key values. It doesn't change connection-string passwords, which you need to change in the database and in `web.config` together. It refuses to run on SharePoint, which has its own procedure. Web farms need the same key on every server, so set those keys by hand.
+
+## What this doesn't do
+
+Patching closes the hole. It doesn't remove an attacker who already got in. If your EDR saw commands run through IIS on a server, treat that server as compromised: keep it isolated, restore it from a known-good backup or rebuild it, patch it before it goes back on the network, then rotate keys and credentials. Follow your EDR vendor's guidance before you release it.
+
+## Requirements
+
+- Windows Server 2016, 2019, 2022 or 2025. IIS2Bleed only affects 2019, 2022 and 2025.
+- Windows PowerShell 5.1, run as administrator or SYSTEM. 32-bit hosts are handled.
+- Outbound HTTPS to `raw.githubusercontent.com` and to the Microsoft Update Catalog download hosts (`catalog.s.download.windowsupdate.com`, `catalog.sf.dl.delivery.mp.microsoft.com`).
+- Free space on the system drive for the IIS2Bleed update: 6 GB on 2019, 5 GB on 2022, 10 GB on 2025. Each script checks the space and stops if there isn't enough.
+
+## Security
+
+These scripts run as administrator or SYSTEM, and the wrapper downloads the other scripts from the `main` branch each time it runs. Anyone who can change this repository can run code on every server that runs it. Read the scripts before you run them, and keep write access to the repository and the short links limited.
+
+## License
+
+[MIT](LICENSE). Provided as is, without warranty. Test before running on production servers. Not affiliated with or endorsed by Microsoft.
