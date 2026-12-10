@@ -1,11 +1,12 @@
 # IIS2heal
 
-PowerShell scripts that check and fix the two December 2026 IIS vulnerabilities on Windows Server, then rotate ASP.NET machine keys where that's needed. Run the wrapper once and it does the next step that's due. Run it again after each restart until it reports `COMPLETE`.
+PowerShell scripts that check and fix the three December 2026 IIS vulnerabilities on Windows Server, then rotate ASP.NET machine keys where that's needed. Run the wrapper once and it does the next step that's due. Run it again after each restart until it reports `COMPLETE`.
 
 | Name | CVE | What it is | What fixes it |
 |---|---|---|---|
 | NemesIIS | [CVE-2026-142748](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748) | ASP.NET / .NET Framework remote code execution through IIS (CVSS 9.8). Exploited in the wild. | December 8, 2026 .NET Framework update (on Server 2016, the December OS cumulative update) |
-| IIS2Bleed | [CVE-2026-145705](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705) | HTTP.sys out-of-bounds read over HTTP/2 and HTTP/3 range requests. Can leak `web.config`, including its `machineKey`. | December 8, 2026 Windows cumulative update only. The .NET update does **not** fix it. |
+| IIS2Bleed | [CVE-2026-145705](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705) | HTTP.sys out-of-bounds read over HTTP/2 and HTTP/3 range requests. Can leak `web.config`, including its `machineKey`. | December 8, 2026 Windows cumulative update (or the December 10 update below). The .NET update does **not** fix it. |
+| IIS access bypass | [CVE-2026-105519](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519) | IIS path-equivalence flaw (CVSS 8.1). Lets an unauthenticated attacker get past access rules in apps that use ASP.NET Forms authentication with `<authorization>` rules in `web.config`. Exploited in the wild; on the CISA KEV list. Affects Server 2016 too. | December 10, 2026 out-of-band Windows cumulative update. It includes the December 8 update, so it fixes IIS2Bleed as well. |
 
 ## Quick start
 
@@ -22,13 +23,13 @@ irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Secure-IIS
 It asks two questions, so you don't need to set any variables:
 
 1. **At the start:** whether to restart the server automatically if an update needs it. Users who are signed in get a 5-minute warning. Answer, then walk away while it installs.
-2. **At the end:** once both fixes are in effect, it shows what it found in `web.config` and recommends whether to rotate the machine keys. Then it asks `[y/N]` before changing anything.
+2. **At the end:** once all fixes are in effect, it shows what it found in `web.config` and recommends whether to rotate the machine keys. Then it asks `[y/N]` before changing anything.
 
 Each step prints a timestamped status line, and its output shows as it runs. Installing a cumulative update can take 30 to 60 minutes.
 
 ## The scripts
 
-The wrapper downloads the other five from this repository each time it runs. Each one also works on its own.
+The wrapper downloads the other scripts from this repository each time it runs. Each one also works on its own.
 
 | Script | Short link | What it does | Changes the server? |
 |---|---|---|---|
@@ -37,6 +38,8 @@ The wrapper downloads the other five from this repository each time it runs. Eac
 | [`Remediate-CVE-2026-142748.ps1`](Remediate-CVE-2026-142748.ps1) | `a.xon.ac/fix2026142748` | NemesIIS fix: downloads the right .NET MSUs from the Microsoft Update Catalog, checks their SHA-1 and installs them | Yes |
 | [`Verify-CVE-2026-145705.ps1`](Verify-CVE-2026-145705.ps1) | `a.xon.ac/check2026145705` | IIS2Bleed check: compares the OS build with the fixed build. Also reports whether IIS is installed, the HTTP/2 and HTTP/3 settings, and any explicit `machineKey` (values are never printed). | No |
 | [`Remediate-CVE-2026-145705.ps1`](Remediate-CVE-2026-145705.ps1) | `a.xon.ac/fix2026145705` | IIS2Bleed fix: downloads the December cumulative update from the Microsoft Update Catalog, checks its SHA-1 and installs it | Yes |
+| [`Verify-CVE-2026-105519.ps1`](Verify-CVE-2026-105519.ps1) | `a.xon.ac/check2026105519` | CVE-2026-105519 check: compares the OS build with the fixed build. Also lists the `web.config` files that turn on Forms authentication or set access rules (paths only). | No |
+| [`Remediate-CVE-2026-105519.ps1`](Remediate-CVE-2026-105519.ps1) | `a.xon.ac/fix2026105519` | CVE-2026-105519 fix: downloads the December 10 out-of-band cumulative update from the Microsoft Update Catalog, checks its SHA-1 and installs it (on Server 2016, the December servicing stack first if it's missing) | Yes |
 | [`Rotate-IISMachineKey.ps1`](Rotate-IISMachineKey.ps1) | `a.xon.ac/iiskeyrotate` | Reports machine keys and connection-string passwords. Rotates the keys only after you confirm. | Only if you confirm |
 
 To run one script on its own, swap in its file name:
@@ -47,33 +50,33 @@ irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Verify-CVE
 
 ### Fixed builds
 
-| Windows Server | NemesIIS (.NET) | IIS2Bleed (OS build) |
-|---|---|---|
-| 2016 | KB5134786 (OS cumulative update, 14393.9782) + KB5137295 (.NET 4.8) | Not affected |
-| 2019 | KB5137289 (.NET 4.8) or KB5137290 (.NET 4.7.2) | 17763.9623, KB5134640 |
-| 2022 | KB5137284 (.NET 4.8.1) or KB5137287 (.NET 4.8) | 20348.6016, KB5133464 |
-| 2025 | KB5137282 (.NET 4.8.1) | 26100.34029, KB5134635 (hotpatch: KB5134633) |
-| 23H2 | Not covered (no December update) | Not affected |
+| Windows Server | NemesIIS (.NET) | IIS2Bleed (OS build) | CVE-2026-105519 (OS build) |
+|---|---|---|---|
+| 2016 | KB5134786 (OS cumulative update, 14393.9782) + KB5137295 (.NET 4.8) | Not affected | 14393.9784, KB5143581 |
+| 2019 | KB5137289 (.NET 4.8) or KB5137290 (.NET 4.7.2) | 17763.9623, KB5134640 | 17763.9625, KB5143582 |
+| 2022 | KB5137284 (.NET 4.8.1) or KB5137287 (.NET 4.8) | 20348.6016, KB5133464 | 20348.6019, KB5143584 |
+| 2025 | KB5137282 (.NET 4.8.1) | 26100.34029, KB5134635 (hotpatch: KB5134633) | 26100.34034, KB5143580 (hotpatch: KB5143588) |
+| 23H2 | Not covered (no December update) | Not affected | No update (out of support) |
 
-A later cumulative update also passes, because it carries the fix.
+A later cumulative update also passes, because it carries the fix. Because Windows cumulative updates include every earlier fix, a server that passes the CVE-2026-105519 check also has the earlier IIS and HTTP.sys fixes, such as CVE-2026-119961 (IIS, November 2026) and CVE-2026-47291 (HTTP.sys, June 2026).
 
 ## Results
 
-The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | NemesIIS: PATCHED | IIS2Bleed: PATCHED | keys: not rotated | ...`
+The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | NemesIIS: PATCHED | IIS2Bleed: PATCHED | CVE-2026-105519: PATCHED | keys: not rotated | ...`
 
 | Result | Exit code | Next step |
 |---|---|---|
-| `COMPLETE` | 0 | Nothing. Both fixes are in effect, and the keys were rotated or don't need to be. |
+| `COMPLETE` | 0 | Nothing. All fixes are in effect, and the keys were rotated or don't need to be. |
 | `FAILED` | 1 | An install or the rotation failed. Read the step output above the result. |
 | `WAITING_FOR_REBOOT` | 2 | Restart, or wait for the scheduled restart, then run it again. |
 | `OUT_OF_SCOPE` | 3 | Not Windows Server 2016-2025. |
 | `ERROR` | 4 | A script couldn't be downloaded or run. |
 | `NEEDS_REVIEW` | 5 | A check needs a person, for example an update listed as installed while the files are still old. |
-| `KEYS_TO_REVIEW` | 6 | Datto only: both fixes are in effect, but `web.config` holds a `machineKey` or passwords. |
+| `KEYS_TO_REVIEW` | 6 | Datto only: all fixes are in effect, but `web.config` holds a `machineKey` or passwords. |
 
 ## Running from Datto RMM
 
-Create a PowerShell component, paste in the contents of `Secure-IISServer.ps1`, and set the timeout to at least **120 minutes**, because one run can install both updates. A component has no one to answer the questions, so it uses these variables instead. In a console you can set them first (for example `$env:RebootAfter = 'true'`) to skip a question.
+Create a PowerShell component, paste in the contents of `Secure-IISServer.ps1`, and set the timeout to at least **120 minutes**, because one run can install the .NET and Windows updates. A component has no one to answer the questions, so it uses these variables instead. In a console you can set them first (for example `$env:RebootAfter = 'true'`) to skip a question.
 
 | Variable | Values | Default |
 |---|---|---|
@@ -83,7 +86,7 @@ Create a PowerShell component, paste in the contents of `Secure-IISServer.ps1`, 
 | `Force` | `true` | Rotate again, or rotate on Server 2016/23H2 |
 | `ResultUDF` | `1`-`30` | Writes the result line to that Datto UDF |
 
-Run the job again after each restart. To check servers without changing anything, run `Verify-CVE-2026-145705.ps1` with `ResultUDF` set: the UDF then shows the patch status and whether IIS is installed on each server.
+Run the job again after each restart. To check servers without changing anything, run `Verify-CVE-2026-105519.ps1` with `ResultUDF` set: the UDF then shows the patch status, whether IIS is installed, and how many `web.config` files use Forms authentication or access rules.
 
 ## Machine key rotation
 
@@ -112,10 +115,10 @@ Patching closes the hole. It doesn't remove an attacker who already got in. If y
 
 ## Requirements
 
-- Windows Server 2016, 2019, 2022 or 2025. IIS2Bleed only affects 2019, 2022 and 2025.
+- Windows Server 2016, 2019, 2022 or 2025. IIS2Bleed only affects 2019, 2022 and 2025; CVE-2026-105519 affects all four.
 - Windows PowerShell 5.1, run as administrator or SYSTEM. 32-bit hosts are handled.
-- Outbound HTTPS to `raw.githubusercontent.com` and to the Microsoft Update Catalog download hosts (`catalog.s.download.windowsupdate.com`, `catalog.sf.dl.delivery.mp.microsoft.com`).
-- Free space on the system drive for the IIS2Bleed update: 6 GB on 2019, 5 GB on 2022, 10 GB on 2025. Each script checks the space and stops if there isn't enough.
+- Outbound HTTPS to `raw.githubusercontent.com`, the Microsoft Update Catalog (`www.catalog.update.microsoft.com`) and its download hosts (`catalog.s.download.windowsupdate.com`, `catalog.sf.dl.delivery.mp.microsoft.com`).
+- Free space on the system drive for the Windows cumulative update: 6 GB on 2016 and 2019, 5 GB on 2022, 10 GB on 2025. Each script checks the space and stops if there isn't enough.
 
 ## Security
 

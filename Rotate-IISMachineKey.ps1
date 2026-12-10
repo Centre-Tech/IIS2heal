@@ -56,7 +56,9 @@
       ResultUDF = 1..30           also write the result line to that Datto RMM UDF
 
 .NOTES
-    Version 1.1, 2026-12-10. 1.1: asks before rotating when run in a console; the report counts keys and
+    Version 1.2, 2026-12-10. 1.2: always starts IIS again after the rotation, even when iisreset /stop fails
+    partway (1.1 left IIS stopped), and checks that every IIS service that was running is running again.
+    1.1: asks before rotating when run in a console; the report counts keys and
     passwords found in web.config. Pairs with Verify-/Remediate-CVE-2026-145705.ps1 1.0.
     Windows PowerShell 5.1 or later, run as administrator or SYSTEM. 32-bit hosts are handled.
 #>
@@ -332,8 +334,12 @@ function Invoke-Rotation {
     $null = Start-Process -FilePath "$sysDir\icacls.exe" -ArgumentList "`"$($r.Backup)`" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F" -Wait -PassThru -WindowStyle Hidden
 
     $newKeys = @{}   # old key pair -> new pair, so files that shared a key keep sharing one
-    $stopped = $false
-    $problem = $null
+    $stopTried = $false
+    $problem   = $null
+    # IIS services running now: after the rotation each of these must be running again,
+    # even if iisreset /stop failed halfway (it can stop some services and then report an error)
+    $iisServices = @(Get-Service -Name 'WAS', 'W3SVC', 'AppHostSvc', 'IISADMIN', 'FTPSVC', 'W3LOGSVC', 'WMSVC' -ErrorAction SilentlyContinue |
+                     Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name })
     try {
         foreach ($f in $explicitFiles) {
             Copy-Item -LiteralPath $f -Destination (Join-Path $r.Backup ($f -replace '[:\\/]', '_')) -Force
@@ -362,9 +368,9 @@ function Invoke-Rotation {
             foreach ($i in $r.Items) { if ($i.File -eq $f -and $i.Kind -eq 'explicit') { $i.Detail = "machineKey written into the file: $(if ($keyMode -eq 'Remove') { 'now auto-generated' } else { 'replaced' })" } }
         }
 
+        $stopTried = $true
         $p = Start-Process -FilePath "$sysDir\iisreset.exe" -ArgumentList '/stop' -Wait -PassThru -WindowStyle Hidden
-        if ($p.ExitCode -ne 0) { throw "iisreset /stop failed (exit $($p.ExitCode))" }
-        $stopped = $true
+        if ($p.ExitCode -ne 0) { throw "iisreset /stop failed (exit $($p.ExitCode)); auto-generated keys not cleared, run this again" }
 
         foreach ($pool in $r.Pools) {
             if (-not $pool.Sid) { $pool.Cleared = 'account not found'; $problem = 'one or more app pool accounts could not be resolved'; continue }
@@ -374,9 +380,27 @@ function Invoke-Rotation {
     } catch {
         $problem = $_.Exception.Message
     } finally {
-        if ($stopped) {
+        # Always start IIS again once a stop was attempted, whether or not the stop reported success
+        if ($stopTried) {
             $p = Start-Process -FilePath "$sysDir\iisreset.exe" -ArgumentList '/start' -Wait -PassThru -WindowStyle Hidden
-            if ($p.ExitCode -ne 0) { $problem = "IIS did not start again (iisreset /start exit $($p.ExitCode)); start it by hand" }
+            $startExit = $p.ExitCode
+            $down = @()
+            foreach ($name in $iisServices) {
+                $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+                if (-not $svc -or $svc.Status -eq 'Running') { continue }
+                try {
+                    Start-Service -Name $name -ErrorAction Stop
+                    $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(60))
+                } catch {
+                    $down += $name
+                }
+            }
+            if ($down.Count) {
+                $msg = "IIS did not start again ($($down -join ', ') not running; iisreset /start exit $startExit); start it by hand"
+                $problem = $(if ($problem) { "$problem; $msg" } else { $msg })
+            } elseif ($problem) {
+                $problem += '; IIS was started again'
+            }
         }
     }
 

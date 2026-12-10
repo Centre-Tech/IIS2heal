@@ -1,18 +1,20 @@
 <#
 .SYNOPSIS
-    One Datto component for the December 2026 IIS flaws: installs the NemesIIS and IIS2Bleed fixes, waits for
-    the reboot, then checks ASP.NET machine keys and rotates them if you say so. Run it again after each reboot
-    until it reports COMPLETE.
+    One Datto component for the December 2026 IIS flaws: installs the NemesIIS, IIS2Bleed and CVE-2026-105519
+    fixes, waits for the reboot, then checks ASP.NET machine keys and rotates them if you say so. Run it again
+    after each reboot until it reports COMPLETE.
 
 .DESCRIPTION
     Each run does the next step that's due, then stops:
       1. NemesIIS (CVE-2026-142748): check; if not patched, install the .NET fix and check again.
-      2. IIS2Bleed (CVE-2026-145705): check; if not patched, install the Windows cumulative update and check again.
-         Server 2016 and 23H2 aren't affected by IIS2Bleed; the step passes there.
-      3. Reboot: if either fix needs one, restart with a 5-minute warning, or stop and report WAITING_FOR_REBOOT.
+      2. Windows fixes: check IIS2Bleed (CVE-2026-145705) and the IIS access bypass (CVE-2026-105519).
+         If CVE-2026-105519 isn't fixed, install the December 10 out-of-band cumulative update, which fixes
+         both. Otherwise, if only IIS2Bleed isn't fixed, install the December 8 cumulative update.
+         Server 2016 isn't affected by IIS2Bleed but is affected by CVE-2026-105519.
+      3. Reboot: if any fix needs one, restart with a 5-minute warning, or stop and report WAITING_FOR_REBOOT.
            In a console:          asks at the very start, before anything installs, so you can answer and walk away.
            As a Datto component:  restarts only with RebootAfter = true.
-      4. Machine keys: once both fixes are in effect, the rotation script reports what's on the server.
+      4. Machine keys: once all fixes are in effect, the rotation script reports what's on the server.
            In a console:          shows the report and asks before rotating.
            As a Datto component:  rotates only with Apply = true. Otherwise COMPLETE when no machineKey or
                                   password is written into web.config, KEYS_TO_REVIEW when one is (those are
@@ -23,13 +25,13 @@
     RESULT line are used. Step output is printed as it runs; the summary RESULT line comes last.
 
     Result              Exit  Meaning / next step
-    COMPLETE            0     both fixes in effect; keys rotated, or nothing in web.config that needs it
+    COMPLETE            0     all fixes in effect; keys rotated, or nothing in web.config that needs it
     FAILED              1     an install or the rotation failed; see the step output
     WAITING_FOR_REBOOT  2     restart (or wait for the scheduled restart), then run this again
     OUT_OF_SCOPE        3     not Windows Server 2016-2025
     ERROR               4     a script could not be downloaded or run
     NEEDS_REVIEW        5     a check result needs a person (for example REVIEW from a verify script)
-    KEYS_TO_REVIEW      6     both fixes in effect; web.config holds a machineKey or passwords. Rotate (Apply = true)
+    KEYS_TO_REVIEW      6     all fixes in effect; web.config holds a machineKey or passwords. Rotate (Apply = true)
                               if the server faced the internet while unpatched; change the passwords by hand
 
     In a console it asks everything it needs; no variables required. Run PowerShell as administrator, then:
@@ -48,13 +50,14 @@
     Keep the GitHub repository and the short-link service locked down.
 
 .NOTES
-    Version 1.4, 2026-12-10. 1.4: downloads the step scripts straight from GitHub instead of the a.xon.ac short
+    Version 1.5, 2026-12-10. 1.5: adds CVE-2026-105519 (IIS access bypass); one out-of-band update fixes it and
+    IIS2Bleed together. 1.4: downloads the step scripts straight from GitHub instead of the a.xon.ac short
     links, so it works outside the US. 1.3: status line before each step, script output shown live with timings.
     1.2: in a console, asks at the start whether to restart automatically.
     1.1: asks before rotating in a console; KEYS_TO_REVIEW only where web.config holds a key or password;
     step output printed as it runs.
     Windows PowerShell 5.1 or later, run as administrator or SYSTEM. 32-bit hosts are handled.
-    Set the Datto component timeout to at least 120 minutes: one run can install both updates.
+    Set the Datto component timeout to at least 120 minutes: one run can install the .NET and Windows updates.
 #>
 
 $Base = 'https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main'   # GitHub raw files: work from any country
@@ -63,6 +66,8 @@ $Urls = @{
     FixNemesIIS   = "$Base/Remediate-CVE-2026-142748.ps1"
     CheckBleed    = "$Base/Verify-CVE-2026-145705.ps1"
     FixBleed      = "$Base/Remediate-CVE-2026-145705.ps1"
+    CheckBypass   = "$Base/Verify-CVE-2026-105519.ps1"
+    FixBypass     = "$Base/Remediate-CVE-2026-105519.ps1"
     RotateKeys    = "$Base/Rotate-IISMachineKey.ps1"
 }
 
@@ -140,7 +145,7 @@ if ([string]::IsNullOrWhiteSpace($env:RebootAfter) -and (Test-Interactive)) {
 }
 Remove-Item -Path Env:\RebootAfter, Env:\ResultUDF -ErrorAction SilentlyContinue
 
-$state  = [ordered]@{ NemesIIS = '-'; IIS2Bleed = '-'; Keys = '-' }
+$state  = [ordered]@{ NemesIIS = '-'; IIS2Bleed = '-'; Bypass = '-'; Keys = '-' }
 $final  = $null
 $detail = ''
 $needReboot = $false
@@ -164,24 +169,51 @@ try {
             }
         }
 
-        # ---- 2. IIS2Bleed ----
-        $b = Invoke-Step 'CheckBleed' $psExe $work 'Checking the IIS2Bleed fix (December Windows update)...'; $state.IIS2Bleed = $b.Status
-        $bleedApplies = $b.Status -ne 'OUT_OF_SCOPE'
+        # ---- 2. Windows fixes: IIS2Bleed and CVE-2026-105519 ----
+        $bleedText  = 'Checking the IIS2Bleed fix (December 8 Windows update)...'
+        $bypassText = 'Checking the CVE-2026-105519 fix (December 10 out-of-band Windows update)...'
+        $b = Invoke-Step 'CheckBleed' $psExe $work $bleedText; $state.IIS2Bleed = $b.Status
         if ($b.Status -eq 'REVIEW') { $final = 'NEEDS_REVIEW'; $detail = 'IIS2Bleed check says REVIEW'; break }
         if ($b.Status -eq 'ERROR')  { $final = 'ERROR'; $detail = 'IIS2Bleed check could not run'; break }
-        if ($b.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
-        if ($b.Status -eq 'NOT_PATCHED') {
-            $f = Invoke-Step 'FixBleed' $psExe $work 'Installing the IIS2Bleed fix (December Windows cumulative update): download, then 30-60 minutes to install...'; $state.IIS2Bleed = "fix $($f.Status)"
+        $c = Invoke-Step 'CheckBypass' $psExe $work $bypassText; $state.Bypass = $c.Status
+        if ($c.Status -eq 'REVIEW') { $final = 'NEEDS_REVIEW'; $detail = 'CVE-2026-105519 check says REVIEW'; break }
+        if ($c.Status -eq 'ERROR')  { $final = 'ERROR'; $detail = 'CVE-2026-105519 check could not run'; break }
+        $bleedApplies = $b.Status -ne 'OUT_OF_SCOPE'
+        if ($b.Status -eq 'PENDING_REBOOT' -or $c.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
+
+        # The out-of-band update is cumulative and carries the IIS2Bleed fix, so when it is missing it is the one
+        # to install: one download and one restart instead of two
+        if ($c.Status -eq 'NOT_PATCHED') {
+            $fixName  = 'FixBypass'; $fixLabel = 'CVE-2026-105519 fix'
+            $fixText  = 'Installing the December 10 out-of-band cumulative update (fixes CVE-2026-105519 and IIS2Bleed): download, then 30-60 minutes to install, up to 90 on Server 2016...'
+        } elseif ($b.Status -eq 'NOT_PATCHED') {
+            $fixName  = 'FixBleed';  $fixLabel = 'IIS2Bleed fix'
+            $fixText  = 'Installing the IIS2Bleed fix (December Windows cumulative update): download, then 30-60 minutes to install...'
+        } else {
+            $fixName  = $null
+        }
+
+        if ($fixName) {
+            $f = Invoke-Step $fixName $psExe $work $fixText
+            if ($fixName -eq 'FixBypass') { $state.Bypass = "fix $($f.Status)" } else { $state.IIS2Bleed = "fix $($f.Status)" }
             if ($f.Status -in 'FAILED', 'ERROR') {
                 # With a restart already pending (e.g. from the .NET fix), retry after the restart before calling it failed
-                if ($needReboot) { $state.IIS2Bleed = "fix $($f.Status), retry after restart" }
-                else             { $final = 'FAILED'; $detail = "IIS2Bleed fix $($f.Status)"; break }
+                if ($needReboot) {
+                    if ($fixName -eq 'FixBypass') { $state.Bypass = "fix $($f.Status), retry after restart" } else { $state.IIS2Bleed = "fix $($f.Status), retry after restart" }
+                } else {
+                    $final = 'FAILED'; $detail = "$fixLabel $($f.Status)"; break
+                }
             }
             elseif ($f.Status -eq 'REBOOT_REQUIRED') { $needReboot = $true }
             else {
-                $b = Invoke-Step 'CheckBleed' $psExe $work 'Checking the IIS2Bleed fix (December Windows update)...'; $state.IIS2Bleed = $b.Status
-                if ($b.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
-                elseif ($b.Status -ne 'PATCHED') { $final = 'NEEDS_REVIEW'; $detail = "IIS2Bleed still $($b.Status) after the fix"; break }
+                # Installed without needing a restart (or already in): check both again
+                $b = Invoke-Step 'CheckBleed'  $psExe $work $bleedText;  $state.IIS2Bleed = $b.Status
+                $c = Invoke-Step 'CheckBypass' $psExe $work $bypassText; $state.Bypass    = $c.Status
+                if ($b.Status -eq 'PENDING_REBOOT' -or $c.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
+                $ok = 'PATCHED', 'OUT_OF_SCOPE', 'PENDING_REBOOT'
+                if ($b.Status -notin $ok -or $c.Status -notin $ok) {
+                    $final = 'NEEDS_REVIEW'; $detail = "after the $fixLabel, IIS2Bleed is $($b.Status) and CVE-2026-105519 is $($c.Status)"; break
+                }
             }
         }
 
@@ -201,7 +233,7 @@ try {
         # ---- 4. Machine keys ----
         if (-not $bleedApplies -and -not (Test-Truthy $env:Force)) {
             $state.Keys = 'not needed'; $final = 'COMPLETE'
-            $detail = "NemesIIS fix in effect; IIS2Bleed doesn't affect this Windows version, so no key rotation"
+            $detail = "all fixes in effect; IIS2Bleed doesn't affect this Windows version, so no key rotation"
             break
         }
         $k = Invoke-Step 'RotateKeys' $psExe $work 'Checking ASP.NET machine keys...'; $state.Keys = $k.Status
@@ -223,25 +255,25 @@ try {
                 } else {
                     $state.Keys = 'not rotated (declined)'
                     $final  = 'COMPLETE'
-                    $detail = 'both fixes in effect; key rotation declined'
+                    $detail = 'all fixes in effect; key rotation declined'
                     if ($pwds -gt 0) { $detail += "; $pwds connection-string password(s) in web.config to review" }
                     break
                 }
             } elseif ($found) {
                 $state.Keys = 'not rotated'
                 $final  = 'KEYS_TO_REVIEW'
-                $detail = "both fixes in effect; web.config holds $keys machineKey file(s) and $pwds password(s). Rotate (Apply = true) if this server faced the internet while unpatched"
+                $detail = "all fixes in effect; web.config holds $keys machineKey file(s) and $pwds password(s). Rotate (Apply = true) if this server faced the internet while unpatched"
                 break
             } else {
                 $state.Keys = 'not rotated'
                 $final  = 'COMPLETE'
-                $detail = 'both fixes in effect; no machineKey or password in web.config (rotate with Apply = true only if attacker code ran here)'
+                $detail = 'all fixes in effect; no machineKey or password in web.config (rotate with Apply = true only if attacker code ran here)'
                 break
             }
         }
 
-        if     ($k.Status -in 'DONE', 'ALREADY_DONE') { $final = 'COMPLETE'; $detail = 'both fixes in effect; machine keys rotated' }
-        elseif ($k.Status -eq 'OUT_OF_SCOPE')         { $final = 'COMPLETE'; $detail = 'both fixes in effect; rotation not run: ' + ($k.Line -replace '^.*\|\s*', '') }
+        if     ($k.Status -in 'DONE', 'ALREADY_DONE') { $final = 'COMPLETE'; $detail = 'all fixes in effect; machine keys rotated' }
+        elseif ($k.Status -eq 'OUT_OF_SCOPE')         { $final = 'COMPLETE'; $detail = 'all fixes in effect; rotation not run: ' + ($k.Line -replace '^.*\|\s*', '') }
         elseif ($k.Status -eq 'BLOCKED')              { $final = 'NEEDS_REVIEW'; $detail = 'checks passed but the rotation script says BLOCKED' }
         else                                          { $final = 'FAILED'; $detail = "key rotation $($k.Status)" }
     } while ($false)
@@ -257,7 +289,7 @@ try {
 }
 
 $exitCodes = @{ COMPLETE = 0; FAILED = 1; WAITING_FOR_REBOOT = 2; OUT_OF_SCOPE = 3; ERROR = 4; NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6 }
-$line = 'RESULT: {0} | Host: {1} | NemesIIS: {2} | IIS2Bleed: {3} | keys: {4} | {5}' -f $final, $env:COMPUTERNAME, $state.NemesIIS, $state.IIS2Bleed, $state.Keys, $detail
+$line = 'RESULT: {0} | Host: {1} | NemesIIS: {2} | IIS2Bleed: {3} | CVE-2026-105519: {4} | keys: {5} | {6}' -f $final, $env:COMPUTERNAME, $state.NemesIIS, $state.IIS2Bleed, $state.Bypass, $state.Keys, $detail
 Write-Output ''
 Write-Output $line
 
