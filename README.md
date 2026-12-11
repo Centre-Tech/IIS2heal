@@ -78,29 +78,6 @@ The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | Ne
 
 Only one run at a time works on a server: a second one stops straight away with `ALREADY_RUNNING`, because two runs would share the download folder and break each other.
 
-## Running from Datto RMM
-
-The quickest way is to import the ready-made component: download [`datto/IIS2Heal.cpt`](datto/IIS2Heal.cpt), then in Datto RMM go to **Automation > Components > Import**. It's a PowerShell component with the wrapper pasted in, a 120-minute timeout, the variables below and their descriptions. Check the variables before you run it.
-
-To build it yourself instead, create a PowerShell component, paste in the contents of `Secure-IISServer.ps1`, and set the timeout to at least **120 minutes**, because one run can install the .NET and Windows updates. Paste the script rather than running it with `irm | iex`, so Datto gets the exit code. A component has no one to answer the questions, so it uses these variables instead. In a console you can set them first (for example `$env:RebootAfter = 'true'`) to skip a question.
-
-| Variable | Values | Default |
-|---|---|---|
-| `RebootAfter` | `true` / `false` | Don't restart. Restart with a 5-minute warning when `true`. |
-| `Apply` | `true` / `false` | Report only. `true` rotates the keys without asking. |
-| `KeyMode` | `Remove` / `Replace` | `Remove` |
-| `Force` | `true` | Rotate again, or rotate on Server 2016/23H2 |
-| `ResultUDF` | `1`-`30` | Writes the result line to that Datto UDF |
-
-The `.cpt` holds its own copy of the wrapper, so it's exported again whenever `Secure-IISServer.ps1` changes. If you imported an older copy, import the new one or paste the new script into your component.
-
-**A Failure in Datto doesn't always mean something broke.** Datto marks every non-zero exit code as Failure, so read the `RESULT` line at the end of StdOut, or the UDF:
-
-- `WAITING_FOR_REBOOT` shows as Failure on purpose: the update is installed, and someone needs to restart the server. Run the job with `RebootAfter` = `true` and you get `RESTART_SCHEDULED` instead, which shows as Success.
-- `KEYS_TO_REVIEW` and `ALREADY_RUNNING` also need a person, not a fix.
-
-With `ResultUDF` set, the UDF starts with the result word, so a device filter on that UDF (for example, starts with `WAITING_FOR_REBOOT`) lists the servers still waiting for a restart.
-
 Run the job again after each restart. To check servers without changing anything, run `Verify-CVE-2026-105519.ps1` with `ResultUDF` set: the UDF then shows the patch status, whether IIS is installed, and how many `web.config` files use Forms authentication or access rules.
 
 ## Machine key rotation
